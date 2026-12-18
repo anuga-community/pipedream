@@ -421,3 +421,34 @@ def test_npump():
             u_p = np.zeros(1)
         hydraulic_model.step(dt=dt, Q_in=Q_in, Q_0Ik=Q_0Ik, u_p=u_p)
 
+
+
+@pytest.mark.parametrize('shape, g1, g2, g3', [('circular', 0.375, 0.01, 0.0),
+                                               ('rect_closed', 0.375, 0.6, 0.01)])
+def test_preissmann_slot_holds_water(shape, g1, g2, g3):
+    # A closed pipe filled past its crown must hold the water poured into it.
+    # Above the crown the top width is the slot's, so the continuity equation
+    # stores water in the slot; the flow area must count it too (it once stopped
+    # at the full section, and the filled system held 2.3% (pipe) / 1.4% (box)
+    # less water than had gone in).
+    sj = pd.DataFrame({'name': ['A', 'B'], 'id': [0, 1], 'z_inv': [0.0, 0.0], 'h_0': [1e-3, 1e-3],
+                       'bc': [False, False], 'storage': ['functional', 'functional'], 'a': [0.0, 0.0],
+                       'b': [0.0, 0.0], 'c': [0.81, 0.81], 'max_depth': [np.inf, np.inf],
+                       'map_x': [0.0, 18.0], 'map_y': [0.0, 0.0]})
+    sl = pd.DataFrame({'name': ['P'], 'id': [0], 'sj_0': [0], 'sj_1': [1], 'in_offset': [0.0],
+                       'out_offset': [0.0], 'dx': [18.0], 'n': [0.013], 'shape': [shape], 'g1': [g1],
+                       'g2': [g2], 'g3': [g3], 'g4': [0.0], 'Q_0': [0.0], 'h_0': [1e-3], 'ctrl': [False],
+                       'A_s': [1e-4], 'A_c': [0.0], 'C': [0.0]})
+    model = nSuperLink(sl, sj, internal_links=6)
+
+    def held():
+        model.link_hydraulic_geometry()
+        return ((model._A_ik * model._dx_ik).sum() + (model._A_SIk * model._h_Ik).sum()
+                + model.compute_storage_volumes().sum())
+
+    v0 = held()
+    Q, dt, n = 0.005, 0.05, 24000
+    for _ in range(n):
+        model.step(Q_in=np.array([Q, 0.0]), dt=dt)
+    assert model.H_j.min() > 3 * g1                    # well past the crown
+    assert abs(held() - v0 - Q * dt * n) < 1e-3 * Q * dt * n
