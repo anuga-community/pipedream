@@ -49,6 +49,35 @@ def Circular_A_ik(h_Ik, h_Ip1k, g1):
     A = r**2 * (theta - np.cos(theta) * np.sin(theta))
     return A
 
+@njit(float64(float64, float64, float64, float64),
+      cache=True)
+def Circular_A_slot_ik(h_Ik, h_Ip1k, g1, g2):
+    """
+    Cross-sectional area of flow for link i, superlink k, counting the
+    Preissmann slot above the crown.
+
+    Above the crown the top width is the slot's (Circular_B_ik), so the
+    continuity equation stores water there; the area must hold that water too,
+    or every metre of head above the crown is water the solver counts but the
+    pipe does not hold, and it comes back out as water that never went in.
+
+    Inputs:
+    -------
+    h_Ik: np.ndarray
+        Depth at upstream junction (meters)
+    h_Ip1k: np.ndarray
+        Depth at downstream junction (meters)
+    g1: np.ndarray
+        Diameter of channel (meters)
+    g2: float
+        Width of Preissman slot (as a ratio of the diameter)
+    """
+    A = Circular_A_ik(h_Ik, h_Ip1k, g1)
+    y = (h_Ik + h_Ip1k) / 2
+    if y > g1:
+        A += g2 * g1 * (y - g1)
+    return A
+
 @njit(float64(float64, float64, float64),
       cache=True)
 def Circular_Pe_ik(h_Ik, h_Ip1k, g1):
@@ -163,6 +192,32 @@ def Rect_Closed_A_ik(h_Ik, h_Ip1k, g1, g2):
     if y > y_max:
         y = y_max
     A = y * b
+    return A
+
+@njit(float64(float64, float64, float64, float64, float64),
+      cache=True)
+def Rect_Closed_A_slot_ik(h_Ik, h_Ip1k, g1, g2, g3):
+    """
+    Cross-sectional area of flow for link i, superlink k, counting the
+    Preissmann slot above the roof (see Circular_A_slot_ik).
+
+    Inputs:
+    -------
+    h_Ik: np.ndarray
+        Depth at upstream junction (meters)
+    h_Ip1k: np.ndarray
+        Depth at downstream junction (meters)
+    g1: np.ndarray
+        Height of channel (meters)
+    g2: np.ndarray
+        Width of channel (meters)
+    g3: float
+        Width of Preissman slot (as a ratio of the width)
+    """
+    A = Rect_Closed_A_ik(h_Ik, h_Ip1k, g1, g2)
+    y = (h_Ik + h_Ip1k) / 2
+    if y > g1:
+        A += g3 * g2 * (y - g1)
     return A
 
 @njit(float64(float64, float64, float64, float64),
