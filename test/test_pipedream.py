@@ -523,9 +523,69 @@ def test_conserve_internals_corrects_made_water():
         assert (model._h_Ik[inner] >= np.minimum(h[inner] + dh, model.min_depth) - 1e-15).all()
         model._h_Ik[:] = h
 
-def test_conserve_mass_nearly_dry_pipe_does_not_swing():
-    # Water backing up a nearly dry pipe from its lower end: correcting depths
-    # and taking flows from continuity swung to tens of m3/s here
+def _captured_superlinks(n, m, seed):
+    # n superlinks of m internal junctions with random recurrence coefficients,
+    # most of them part dry
+    r = np.random.default_rng(seed)
+    U = -10.0 ** r.uniform(-3, 1, (n, m + 2))
+    X = -10.0 ** r.uniform(-3, 1, (n, m + 2))
+    b = r.normal(0, 1, (n, m + 1)) * 10.0 ** r.uniform(-6, 0, (n, 1))
+    return U, X, b
+
+def test_compiled_nnls_matches_scipy():
+    import scipy.optimize
+    from pipedream_solver.nsuperlink import numba_bidiagonal_depths, numba_nonnegative_depths
+    n, m = 2000, 5
+    U, X, b = _captured_superlinks(n, m, 0)
+    nk = np.full(n, m + 1)
+    h, bad = np.zeros(n * (m + 2)), np.zeros(n, dtype=np.bool_)
+    args = (nk, np.arange(n) * (m + 1), np.arange(n) * (m + 2), U.ravel(), X.ravel(), b.ravel(), h, bad)
+    numba_bidiagonal_depths(*args)
+    assert bad.sum() > n / 2
+    numba_nonnegative_depths(*args)
+    assert not bad.any()
+    h = h.reshape(n, m + 2)[:, 1:-1]
+    for k in range(n):
+        A = np.zeros((m + 1, m))
+        A.flat[::m + 1] = U[k, :m]
+        A.flat[m::m + 1] = -X[k, 1:m + 1]
+        assert np.allclose(h[k], scipy.optimize.nnls(A, b[k])[0], atol=1e-8, rtol=1e-6)
+
+def test_compiled_nnls_keeps_water_behind_tiny_coefficients():
+    # A sub-reach whose coefficients are ~1e-10 of its neighbour's still holds water
+    from pipedream_solver.nsuperlink import numba_bidiagonal_depths, numba_nonnegative_depths
+    U = np.array([-1.0, -1e-10, -1.0, 0.0])
+    X = np.array([0.0, -1.0, -1e-10, 0.0])
+    b = np.array([1.0, 0.0, 0.0])          # junction 1 dry, junction 2 set by its own tiny rows
+    b[1] = -1e-10 * 4e-3
+    h, bad = np.zeros(4), np.zeros(1, dtype=np.bool_)
+    args = (np.array([3]), np.array([0]), np.array([0]), U, X, b, h, bad)
+    numba_bidiagonal_depths(*args)
+    numba_nonnegative_depths(*args)
+    # By hand: with junction 1 dry, A's second column is [0, -1e-10, 1e-10], so
+    # h = (1e-10 * 4e-13) / (2 * 1e-20) = 0.002 (scipy's nnls returns 0.0020003)
+    assert h[1] == 0.0
+    assert abs(h[2] - 2e-3) < 1e-12
+
+def test_compiled_nnls_run_matches_python():
+    # The same run through SuperLink's Python loops and nSuperLink's compiled ones
+    from pipedream_solver.superlink import SuperLink
+    kw = dict(internal_links=internal_links, method='nnls', conserve_mass=True)
+    a = nSuperLink(hillslope_superlinks, hillslope_superjunctions, **kw)
+    b = nSuperLink(hillslope_superlinks, hillslope_superjunctions, **kw)
+    b.solve_internals_nnls = lambda: SuperLink.solve_internals_nnls(b)
+    b.conserve_internals = lambda: SuperLink.conserve_internals(b)
+    Q_in = np.zeros(a.M)
+    Q_in[0] = 1e-2
+    for _ in range(200):
+        a.step(Q_in=Q_in, dt=1.0)
+        b.step(Q_in=Q_in, dt=1.0)
+    assert np.allclose(a.H_j, b.H_j, atol=1e-6)
+    assert np.allclose(a.h_Ik, b.h_Ik, atol=1e-6)
+    assert np.allclose(a.Q_ik, b.Q_ik, atol=1e-6)
+
+
+def nearly_dry_model():
     superjunctions = pd.DataFrame(
         {'id': [0, 1], 'z_inv': [0.5522, 0.0], 'h_0': [0.001, 0.001],
          'bc': [False, False], 'storage': ['functional'] * 2,
@@ -538,8 +598,29 @@ def test_conserve_mass_nearly_dry_pipe_does_not_swing():
          'C_dk': [1.0], 'A_s': [1e-4], 'ctrl': [False], 'A_c': [0.0], 'C': [0.0]})
     model = nSuperLink(superlinks, superjunctions, internal_links=6, method='nnls',
                        conserve_mass=True, min_depth=0.001)
+    return model
+
+
+def test_conserve_mass_nearly_dry_pipe_does_not_swing():
+    # Water backing up a nearly dry pipe from its lower end: correcting depths
+    # and taking flows from continuity swung to tens of m3/s here
+    model = nearly_dry_model()
     for rate in range(20000):
         backwater = min(0.004 * rate * 0.01, 0.6)
         model.step(Q_in=np.array([0.0005, 2 * (backwater - model.H_j[1])]), dt=0.01)
         assert np.abs(model.Q_ik).max() < 0.5
         assert model.h_Ik[1:-1].min() >= 0        # the end depths are the pits'
+
+
+def test_compiled_nnls_matches_python_in_a_nearly_dry_pipe():
+    # The same backwater case, where the old and new conserving steps differ
+    from pipedream_solver.superlink import SuperLink
+    a, b = nearly_dry_model(), nearly_dry_model()
+    b.solve_internals_nnls = lambda: SuperLink.solve_internals_nnls(b)
+    b.conserve_internals = lambda: SuperLink.conserve_internals(b)
+    for rate in range(5000):
+        backwater = min(0.004 * rate * 0.01, 0.6)
+        a.step(Q_in=np.array([0.0005, 2 * (backwater - a.H_j[1])]), dt=0.01)
+        b.step(Q_in=np.array([0.0005, 2 * (backwater - b.H_j[1])]), dt=0.01)
+        assert np.allclose(a.h_Ik, b.h_Ik, atol=1e-6)
+        assert np.allclose(a.Q_ik, b.Q_ik, atol=1e-6)
