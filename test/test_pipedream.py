@@ -583,3 +583,44 @@ def test_compiled_nnls_run_matches_python():
     assert np.allclose(a.H_j, b.H_j, atol=1e-6)
     assert np.allclose(a.h_Ik, b.h_Ik, atol=1e-6)
     assert np.allclose(a.Q_ik, b.Q_ik, atol=1e-6)
+
+
+def nearly_dry_model():
+    superjunctions = pd.DataFrame(
+        {'id': [0, 1], 'z_inv': [0.5522, 0.0], 'h_0': [0.001, 0.001],
+         'bc': [False, False], 'storage': ['functional'] * 2,
+         'a': [0.0, 0.0], 'b': [0.0, 0.0], 'c': [0.81, 0.81],
+         'max_depth': [np.inf, np.inf]})
+    superlinks = pd.DataFrame(
+        {'id': [0], 'sj_0': [0], 'sj_1': [1], 'in_offset': [0.0], 'out_offset': [0.0],
+         'dx': [35.0], 'n': [0.013], 'shape': ['circular'], 'g1': [0.9], 'g2': [0.009],
+         'g3': [0.0], 'g4': [0.0], 'Q_0': [0.0], 'h_0': [0.001], 'C_uk': [0.5],
+         'C_dk': [1.0], 'A_s': [1e-4], 'ctrl': [False], 'A_c': [0.0], 'C': [0.0]})
+    model = nSuperLink(superlinks, superjunctions, internal_links=6, method='nnls',
+                       conserve_mass=True, min_depth=0.001)
+    return model
+
+
+def test_conserve_mass_nearly_dry_pipe_does_not_swing():
+    # Water backing up a nearly dry pipe from its lower end: correcting depths
+    # and taking flows from continuity swung to tens of m3/s here
+    model = nearly_dry_model()
+    for rate in range(20000):
+        backwater = min(0.004 * rate * 0.01, 0.6)
+        model.step(Q_in=np.array([0.0005, 2 * (backwater - model.H_j[1])]), dt=0.01)
+        assert np.abs(model.Q_ik).max() < 0.5
+        assert model.h_Ik[1:-1].min() >= 0        # the end depths are the pits'
+
+
+def test_compiled_nnls_matches_python_in_a_nearly_dry_pipe():
+    # The same backwater case, where the old and new conserving steps differ
+    from pipedream_solver.superlink import SuperLink
+    a, b = nearly_dry_model(), nearly_dry_model()
+    b.solve_internals_nnls = lambda: SuperLink.solve_internals_nnls(b)
+    b.conserve_internals = lambda: SuperLink.conserve_internals(b)
+    for rate in range(5000):
+        backwater = min(0.004 * rate * 0.01, 0.6)
+        a.step(Q_in=np.array([0.0005, 2 * (backwater - a.H_j[1])]), dt=0.01)
+        b.step(Q_in=np.array([0.0005, 2 * (backwater - b.H_j[1])]), dt=0.01)
+        assert np.allclose(a.h_Ik, b.h_Ik, atol=1e-6)
+        assert np.allclose(a.Q_ik, b.Q_ik, atol=1e-6)

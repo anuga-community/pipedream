@@ -1558,7 +1558,9 @@ class nSuperLink(SuperLink):
         f8 = lambda x: np.ascontiguousarray(x, dtype=np.float64)
         _h_Ik, _Q_ik = f8(self._h_Ik), f8(self._Q_ik)
         numba_conserve_internals(self.nk.astype(np.int64), self._i_1k.astype(np.int64),
-                                 self._I_1k.astype(np.int64), f8(self._E_Ik), f8(self._D_Ik),
+                                 self._I_1k.astype(np.int64), f8(self._a_ik), f8(self._b_ik),
+                                 f8(self._c_ik), f8(self._P_ik), f8(self._A_ik),
+                                 f8(self._E_Ik), f8(self._D_Ik),
                                  _h_Ik, _Q_ik, f8(self._Q_uk), f8(self._Q_dk),
                                  float(self.min_depth))
         self._h_Ik, self._Q_ik = _h_Ik, _Q_ik
@@ -3391,28 +3393,75 @@ def numba_nonnegative_depths(nk, i1, I1, U, X, b, h, bad):
                 h[a + j] = x[j]
 
 @njit
-def numba_conserve_internals(nk, i1, I1, E, D, h, Q, Qu, Qd, min_depth):
+def numba_conserve_internals(nk, i1, I1, a, b, c, P, A, E, D, h, Q, Qu, Qd, min_depth):
     """
     Compiled SuperLink.conserve_internals.
     """
+    g = 9.81
     for k in range(len(nk)):
-        n, a = nk[k], I1[k]
-        fl = np.minimum(h[a + 1:a + n], min_depth)
-        for _ in range(3):
-            excess = -(Qu[k] - Qd[k])
-            for j in range(n + 1):
-                excess += E[a + j] * h[a + j] - D[a + j]
-            if n < 2 or abs(excess) < 1e-15:
+        n, i, I = nk[k], i1[k], I1[k]
+        if n < 2:
+            Q[i] = (Qu[k] + Qd[k]) / 2
+            continue
+        q = np.zeros(n)
+        q[0] = Qu[k] - (E[I] * h[I] - D[I])
+        q[n - 1] = Qd[k] + E[I + n] * h[I + n] - D[I + n]
+        m = n - 2
+        if m > 0:
+            # Tridiagonal system for the flows between the two end flows
+            lo, di, up, r = np.zeros(m), np.zeros(m), np.zeros(m), np.zeros(m)
+            for j in range(m):
+                l = i + 1 + j
+                u = g * A[l] / E[I + 1 + j]
+                v = g * A[l] / E[I + 2 + j]
+                lo[j] = a[l] - u
+                di[j] = b[l] + u + v
+                up[j] = c[l] - v
+                r[j] = P[l] + u * D[I + 1 + j] - v * D[I + 2 + j]
+            r[0] -= lo[0] * q[0]
+            r[m - 1] -= up[m - 1] * q[n - 1]
+            for j in range(1, m):
+                w = lo[j] / di[j - 1]
+                di[j] -= w * up[j - 1]
+                r[j] -= w * r[j - 1]
+            q[m] = r[m - 1] / di[m - 1]
+            for j in range(m - 2, -1, -1):
+                q[j + 1] = (r[j] - up[j] * q[j + 2]) / di[j]
+        # No junction gives more water than it holds above min_depth
+        for _ in range(2 * n):
+            cut = False
+            for j in range(1, n):
+                keep = min(max(D[I + j] / E[I + j], 0.0), min_depth)
+                have = D[I + j] - E[I + j] * keep + max(q[j - 1], 0.0) + max(-q[j], 0.0)
+                back = -q[j - 1] if (q[j - 1] < 0 and j > 1) else 0.0
+                on = q[j] if (q[j] > 0 and j < n - 1) else 0.0
+                ends = ((max(-q[0], 0.0) if j == 1 else 0.0)
+                        + (max(q[n - 1], 0.0) if j == n - 1 else 0.0))
+                if back + on > 0 and back + on + ends > have * (1 + 1e-12) + 1e-15:
+                    f = max(have - ends, 0.0) / (back + on)
+                    if back > 0:
+                        q[j - 1] *= f
+                    if on > 0:
+                        q[j] *= f
+                    cut = True
+            if not cut:
                 break
-            tot = 0.0
-            for j in range(n - 1):
-                tot += E[a + 1 + j] * (max(h[a + 1 + j] - fl[j], 0.0) if excess > 0 else 1.0)
-            if tot <= 0:
-                break
-            for j in range(n - 1):
-                w = max(h[a + 1 + j] - fl[j], 0.0) if excess > 0 else 1.0
-                h[a + 1 + j] = max(h[a + 1 + j] - excess * w / tot, fl[j])
-        q = Qu[k]
+        for j in range(1, n):
+            h[I + j] = (D[I + j] + q[j - 1] - q[j]) / E[I + j]
+        # An end that took more than the junction beside it held is made up
+        # from the nearest junctions that have some
+        for j in range(1, n):
+            if h[I + j] < 0:
+                short = -h[I + j] * E[I + j]
+                h[I + j] = 0.0
+                for step in range(1, n):
+                    for o in (j - step, j + step):
+                        if 0 < o < n and short > 0 and h[I + o] > 0:
+                            take = min(short, h[I + o] * E[I + o])
+                            h[I + o] -= take / E[I + o]
+                            short -= take
+        flow = Qu[k]
         for j in range(n):
-            q -= E[a + j] * h[a + j] - D[a + j]
-            Q[i1[k] + j] = q
+            flow -= E[I + j] * h[I + j] - D[I + j]
+            Q[i + j] = flow
+
